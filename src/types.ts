@@ -268,7 +268,7 @@ export type GenaiSource = { url: string; title?: string };
  * - `http`: HTTP error status (408, 409, 425, and 5xx are retryable)
  * - `aborted`: cancelled via AbortSignal
  * - `blocked` / `truncated` / `invalid_json`: response received but unusable
- * - `limiter`: rate limiter capacity exceeded or timed out
+ * - `limiter`: rate limit capacity or `maxWaitMs` exceeded (non-retryable; `limiterCode`, optional `cause`)
  * - `invalid_request`: malformed request or options (non-retryable)
  * - `unsupported`: requested feature unavailable (non-retryable)
  * - `unexpected`: unhandled or internal error
@@ -292,6 +292,7 @@ export type GenaiErrorCode =
  *
  * - `output`: partial or unusable response data when received from API
  * - `settings` / `attempts`: effective settings and total attempt count
+ * - `cause`: last provider error when call stops on `maxWaitMs` (`code: 'limiter'`, `limiterCode: 'MAX_WAIT_EXCEEDED'`)
  */
 export type GenaiError = {
     code: GenaiErrorCode;
@@ -307,6 +308,7 @@ export type GenaiError = {
     output?: GenaiOutput;
     settings?: GenaiSettings;
     attempts?: number;
+    cause?: GenaiError;
 };
 
 /** Single batch item with unique identifier and request. */

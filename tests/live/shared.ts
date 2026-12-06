@@ -66,6 +66,12 @@ export const RED_PNG =
  */
 export const LIVE_LIMITER: GenaiLimiterOptions = { maxRetries: 3, maxWaitMs: 60_000 };
 
+/** Attempt timeout no real call meets: forces timeout on first attempt. */
+export const HALT_TIMEOUT_MS = 1;
+
+/** Limiter options halting at first timeout lock (1 s minimum backoff exceeds `maxWaitMs`). */
+export const HALT_LIMITER: GenaiLimiterOptions = { maxRetries: 3, maxWaitMs: 500 };
+
 /** Repeats of a request after a retryable 5xx (overload) or a rate limit (requests per minute of a free key). */
 const MAX_RETRIES = 2;
 
@@ -763,6 +769,22 @@ export function expectError<T>(
         throw new Error(mask(`${label}: expected ${code} ${status ?? ''}, got ${describeError(error)}`));
     }
     return error;
+}
+
+/**
+ * **Checks halt of named model after attempt timeout**: one attempt, then `limiter` error with timeout as cause.
+ *
+ * - expects `MAX_WAIT_EXCEEDED`, `retryable: false`, `attempts: 1`
+ * - expects `cause`: retryable `timeout`, named in message
+ */
+export async function expectTimeoutHalt<T>(label: string, call: () => Promise<Result<T, GenaiError>>): Promise<void> {
+    const startedAt = performance.now();
+    const result = await call();
+    log(label, `${Math.round(performance.now() - startedAt)} ms ${result.ok ? 'ok' : describeError(result.error)}`);
+    const error = expectError(label, result, 'limiter');
+    expect(error).toMatchObject({ limiterCode: 'MAX_WAIT_EXCEEDED', retryable: false, attempts: 1 });
+    expect(error.cause).toMatchObject({ code: 'timeout', retryable: true });
+    expect(error.message).toContain('Last error (timeout): ');
 }
 
 /** Core cases by id, in the given order. */

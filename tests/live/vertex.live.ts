@@ -4,7 +4,8 @@
 // Live (paid): the whole package on Vertex AI. Needs env GOOGLE_CLOUD_PROJECT, VERTEX_BATCH_BUCKET and gcloud
 // application-default credentials; without GOOGLE_CLOUD_PROJECT every case is skipped, without VERTEX_BATCH_BUCKET
 // the batch cases. Run with `bun run test:live:vertex`; never part of `bun test`.
-// 45 generate requests (core cases on three models, breadth on gemini-3.1-flash-lite), 7 embedding requests,
+// 46 generate requests (core cases on three models, breadth on gemini-3.1-flash-lite, one cut off by a 1 ms attempt
+// timeout), 7 embedding requests,
 // one batch job of eight items and one job of two batch calls (each 4 to 6 minutes).
 
 import { describe, expect, it } from 'bun:test';
@@ -25,7 +26,10 @@ import {
     expectLocalValidation,
     expectNamedModels,
     expectOk,
+    expectTimeoutHalt,
     generate,
+    HALT_LIMITER,
+    HALT_TIMEOUT_MS,
     LIVE_LIMITER,
     log,
     mask,
@@ -142,6 +146,20 @@ describe.skipIf(!HAS_PROJECT)('Vertex AI (live, paid)', () => {
         for (const testCase of BREADTH_CASES) {
             it(testCase.name, () => testCase.run(vertex(), LITE), CASE_TIMEOUT_MS);
         }
+        it(
+            'named model: attempt timeout locks the queue and halts with the timeout as cause',
+            async () => {
+                const gemini = createGenaiModels({
+                    client: { vertex: true, timeoutMs: HALT_TIMEOUT_MS },
+                    limiterOptions: HALT_LIMITER,
+                    models: { lite: LITE },
+                });
+                await expectTimeoutHalt('vertex generate attempt timeout', () =>
+                    gemini.lite('Reply with the single word: ok'),
+                );
+            },
+            CASE_TIMEOUT_MS,
+        );
         it(
             'models/ prefix: HTTP 404 with a message',
             async () => {

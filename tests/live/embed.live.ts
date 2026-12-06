@@ -3,12 +3,22 @@
 
 // Live: embeddings on the Gemini Developer API with the key in env GEMINI_API_KEY.
 // Run with `bun run test:live:embed`, also part of `bun run test:live:key`; never part of `bun test`.
-// Sends 6 requests: 4 plain embedding calls, 2 calls of a named embedding model.
+// Sends 7 requests: 4 plain embedding calls, 2 calls of a named embedding model, 1 cut off by a 1 ms attempt timeout.
 
 import { describe, expect, it } from 'bun:test';
 import { createGenaiClient, createGenaiModels } from '../../src/index.js';
 import type { GenaiEmbedOutput } from '../../src/types.js';
-import { CASE_TIMEOUT_MS, expectEmbeddings, expectOk, LIVE_LIMITER, REQUEST_TIMEOUT_MS, sendOnce } from './shared.js';
+import {
+    CASE_TIMEOUT_MS,
+    expectEmbeddings,
+    expectOk,
+    expectTimeoutHalt,
+    HALT_LIMITER,
+    HALT_TIMEOUT_MS,
+    LIVE_LIMITER,
+    REQUEST_TIMEOUT_MS,
+    sendOnce,
+} from './shared.js';
 
 // -------------------------------------------------------------------
 // --- 1. Constants
@@ -80,6 +90,19 @@ describe('Gemini embeddings (live, key)', () => {
             expect(query.embeddings).toHaveLength(1);
             expect(query.embeddings[0]).toHaveLength(128);
             expect(query.attempts).toBeGreaterThanOrEqual(1);
+        },
+        CASE_TIMEOUT_MS,
+    );
+
+    it(
+        'named embedding model: attempt timeout locks the queue and halts with the timeout as cause',
+        async () => {
+            const gemini = createGenaiModels({
+                client: { timeoutMs: HALT_TIMEOUT_MS },
+                limiterOptions: HALT_LIMITER,
+                models: { vectors: { kind: 'embed', model: 'gemini-embedding-2' } },
+            });
+            await expectTimeoutHalt('embed attempt timeout', () => gemini.vectors('A short sentence.'));
         },
         CASE_TIMEOUT_MS,
     );

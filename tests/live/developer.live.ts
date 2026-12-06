@@ -4,7 +4,8 @@
 // Live: generate, listModels, named models and batch on the Gemini Developer API with the key in env GEMINI_API_KEY.
 // Part of `bun run test:live:key` (with `embed.live.ts` and `decide.live.ts`); never part of `bun test`.
 // Free key: at most 6 requests on gemini-4-hydrogen, 2 on gemini-3.8-flash, 1 on each other model besides
-// gemini-3.1-flash-lite (about 26), plus one embedding and one decision request (mixed named models case). Env LIVE_PAID_KEY=1 adds web search and batch (both fail on a free key);
+// gemini-3.1-flash-lite (about 27, one cut off by a 1 ms attempt timeout), plus one embedding and one decision request
+// (mixed named models case). Env LIVE_PAID_KEY=1 adds web search and batch (both fail on a free key);
 // without it those cases are skipped. Env LIVE_SKIP_MODELS=gemini-3.8-flash skips the cases of that model (often
 // overloaded on a free key: HTTP 503/504).
 
@@ -23,7 +24,10 @@ import {
     expectLocalValidation,
     expectNamedModels,
     expectOk,
+    expectTimeoutHalt,
     generate,
+    HALT_LIMITER,
+    HALT_TIMEOUT_MS,
     IS_PAID_KEY,
     LIVE_LIMITER,
     log,
@@ -163,6 +167,20 @@ describe('Developer API (live, key)', () => {
                 for (const attempts of [wordData.attempts, vectorsData.attempts, decisionData.attempts]) {
                     expect(attempts).toBeGreaterThanOrEqual(1);
                 }
+            },
+            CASE_TIMEOUT_MS,
+        );
+        it(
+            'named model: attempt timeout locks the queue and halts with the timeout as cause',
+            async () => {
+                const gemini = createGenaiModels({
+                    client: { timeoutMs: HALT_TIMEOUT_MS },
+                    limiterOptions: HALT_LIMITER,
+                    models: { lite: LITE },
+                });
+                await expectTimeoutHalt('generate attempt timeout', () =>
+                    gemini.lite('Reply with the single word: ok'),
+                );
             },
             CASE_TIMEOUT_MS,
         );

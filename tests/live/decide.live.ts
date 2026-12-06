@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Live: Decisions API (`gemini-decision-1`) on the Gemini Developer API with the free key in env GEMINI_API_KEY.
-// Run with `bun run test:live:decide`, also part of `bun run test:live:key`; never part of `bun test`. Sends 10 requests.
+// Run with `bun run test:live:decide`, also part of `bun run test:live:key`; never part of `bun test`. Sends 11 requests
+// (one cut off by a 1 ms attempt timeout).
 
 import { describe, expect, it } from 'bun:test';
 import { createGenaiClient, createGenaiModels } from '../../src/index.js';
+import { expectTimeoutHalt, HALT_LIMITER, HALT_TIMEOUT_MS } from './shared.js';
 
 // -------------------------------------------------------------------
 // --- 1. Constants
@@ -212,6 +214,21 @@ describe('Gemini Decisions API (live, free key)', () => {
             expect(unknown).toMatchObject({ ok: false, error: { code: 'http', status: 404, retryable: false } });
             expect(broken).toMatchObject({ ok: false, error: { code: 'http', status: 400, retryable: false } });
             expect(badKey).toMatchObject({ ok: false, error: { code: 'http', status: 400, retryable: false } });
+        },
+        TIMEOUT_MS,
+    );
+
+    it(
+        'named decision model: attempt timeout locks the queue and halts with the timeout as cause',
+        async () => {
+            const gemini = createGenaiModels({
+                client: { ...(apiKey === undefined ? {} : { apiKey }), timeoutMs: HALT_TIMEOUT_MS },
+                limiterOptions: HALT_LIMITER,
+                models: { triage: { kind: 'decide' } },
+            });
+            await expectTimeoutHalt('decide attempt timeout', () =>
+                gemini.triage({ input: 'The mug arrived cracked.', questions: { damaged: DAMAGED } }),
+            );
         },
         TIMEOUT_MS,
     );

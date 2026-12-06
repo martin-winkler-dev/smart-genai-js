@@ -693,16 +693,103 @@ describe('createGenaiModels', () => {
         });
     });
 
-    it('returns the last provider error when an outage outlasts maxWaitMs', async () => {
+    it('returns one limiter error for every call of a halt, the probe keeping its last provider error', async () => {
         const gemini = createGenaiModels({
             client: clientOptions(),
             limiterOptions: { maxWaitMs: 1000 }, // the first lock (retryDelayMs, 2 s) is longer
-            models: { flash: 'gemini-3-flash' },
+            models: { flash: { model: 'gemini-3-flash', modelLimits: { concurrency: 1 } } },
         });
         server.reply(() => apiError(503));
+        const [probe, ...waiting] = await Promise.all([gemini.flash('a'), gemini.flash('b'), gemini.flash('c')]);
+        expect(probe).toMatchObject({
+            ok: false,
+            error: {
+                code: 'limiter',
+                limiterCode: 'MAX_WAIT_EXCEEDED',
+                retryable: false,
+                message: expect.stringContaining('Last error (http): '),
+                cause: { code: 'http', status: 503, retryable: true },
+                settings: { name: 'flash' },
+                attempts: 1,
+            },
+        });
+        for (const result of waiting) {
+            expect(result).toMatchObject({
+                ok: false,
+                error: { code: 'limiter', limiterCode: 'MAX_WAIT_EXCEEDED', retryable: false, attempts: 0 },
+            });
+            expect(result.ok ? undefined : result.error.cause).toBeUndefined();
+        }
+        expect(server.received).toHaveLength(1);
+    });
+
+    it('locks the queue on attempt timeouts without using maxRetries; all calls pass after the probe', async () => {
+        let hanging = 3;
+        let running = 0;
+        const runningAtStart: number[] = [];
+        server.reply(async () => {
+            runningAtStart.push(running);
+            running++;
+            if (hanging > 0) {
+                hanging--;
+                await Bun.sleep(150);
+            }
+            await Bun.sleep(20);
+            running--;
+            return generateResponse('ok');
+        });
+        const gemini = createGenaiModels({
+            client: clientOptions({ timeoutMs: 30 }),
+            limiterOptions: { maxRetries: 0 },
+            models: { flash: 'm' },
+        });
+        const results = await Promise.all(['a', 'b', 'c'].map((text) => gemini.flash(text)));
+        expect(results.map((result) => result.ok && result.data.attempts)).toEqual([2, 2, 2]);
+        // three timed out at once, then the probe alone, then the other two
+        expect(runningAtStart).toEqual([0, 1, 2, 0, 0, 1]);
+    });
+
+    it('retries a 408 alone while the other calls go on', async () => {
+        const fake = queueServer();
+        fake.reply(apiError(408));
+        const gemini = createGenaiModels({
+            client: clientOptions(),
+            limiterOptions: { retryDelayMs: 200 },
+            models: { flash: 'm' },
+        });
+        const first = gemini.flash('a');
+        await Bun.sleep(20);
+        expect(await gemini.flash('b')).toMatchObject({ ok: true, data: { attempts: 1 } });
+        expect(fake.texts).toEqual(['a', 'b']);
+        expect(await first).toMatchObject({ ok: true, data: { attempts: 2 } });
+    });
+
+    it('ends a 408 whose retry delay exceeds maxWaitMs with a limiter error keeping the 408', async () => {
+        server.reply(() => apiError(408));
+        const gemini = createGenaiModels({
+            client: clientOptions(),
+            limiterOptions: { maxWaitMs: 1000 }, // the first retry delay (retryDelayMs, 2 s) is longer
+            models: { flash: 'm' },
+        });
         expect(await gemini.flash('a')).toMatchObject({
             ok: false,
-            error: { code: 'http', status: 503, retryable: true, settings: { name: 'flash' }, attempts: 1 },
+            error: { code: 'limiter', limiterCode: 'MAX_WAIT_EXCEEDED', cause: { status: 408 }, attempts: 1 },
+        });
+    });
+
+    it('halts on a hanging service with the attempt timeout as cause', async () => {
+        server.reply(async () => {
+            await Bun.sleep(150);
+            return generateResponse('ok');
+        });
+        const gemini = createGenaiModels({
+            client: clientOptions({ timeoutMs: 30 }),
+            limiterOptions: { maxWaitMs: 500 }, // the first lock (1 s minimum) is longer
+            models: { flash: 'm' },
+        });
+        expect(await gemini.flash('a')).toMatchObject({
+            ok: false,
+            error: { code: 'limiter', limiterCode: 'MAX_WAIT_EXCEEDED', cause: { code: 'timeout' }, attempts: 1 },
         });
     });
 
@@ -764,7 +851,12 @@ describe('createGenaiModels', () => {
         });
         expect(await gemini.flash('a')).toMatchObject({
             ok: false,
-            error: { code: 'rate_limited', retryAfterMs: 300, attempts: 1 },
+            error: {
+                code: 'limiter',
+                limiterCode: 'MAX_WAIT_EXCEEDED',
+                cause: { code: 'rate_limited', retryAfterMs: 300 },
+                attempts: 1,
+            },
         });
         expect(await gemini.flash('b')).toMatchObject({
             ok: false,
@@ -1482,6 +1574,19 @@ describe('embedding models', () => {
         expect(server.received).toHaveLength(1);
     });
 
+    it('halt on a hanging service with the attempt timeout as cause', async () => {
+        embedServer(150);
+        const gemini = createGenaiModels({
+            client: clientOptions({ timeoutMs: 30 }),
+            limiterOptions: { maxWaitMs: 500 }, // the first lock (1 s minimum) is longer
+            models: { embed: { kind: 'embed', model: 'm' } },
+        });
+        expect(await gemini.embed('a')).toMatchObject({
+            ok: false,
+            error: { code: 'limiter', limiterCode: 'MAX_WAIT_EXCEEDED', cause: { code: 'timeout' }, attempts: 1 },
+        });
+    });
+
     it('retry a network error after the global backoff', async () => {
         // closes the first connection at once (fast, unlike a refused port on Windows), then answers
         let connections = 0;
@@ -2058,6 +2163,42 @@ describe('decision models', () => {
             error: { code: 'http', status: 400, settings, attempts: 1 },
         });
         expect(server.received).toHaveLength(1);
+    });
+
+    it('lock the queue on attempt timeouts without using maxRetries, and halt with one error', async () => {
+        let hanging = 2;
+        const reply = decisionsReply();
+        server.reply(async (request) => {
+            if (hanging > 0) {
+                hanging--;
+                await Bun.sleep(150);
+            }
+            return reply(request);
+        });
+        const valid = { input: 'x', questions: { a: NOUL } };
+        const gemini = createGenaiModels({
+            client: clientOptions({ timeoutMs: 30 }),
+            limiterOptions: { maxRetries: 0 },
+            models: { decide: { kind: 'decide' } },
+        });
+        const results = await Promise.all([gemini.decide(valid), gemini.decide(valid)]);
+        expect(results.map((result) => result.ok && result.data.attempts)).toEqual([2, 2]);
+        expect(server.received).toHaveLength(4);
+        hanging = Number.POSITIVE_INFINITY;
+        const halting = createGenaiModels({
+            client: clientOptions({ timeoutMs: 30 }),
+            limiterOptions: { maxWaitMs: 500 }, // the first lock (1 s minimum) is longer
+            models: { decide: { kind: 'decide', modelLimits: { concurrency: 1 } } },
+        });
+        const [probe, waiting] = await Promise.all([halting.decide(valid), halting.decide(valid)]);
+        expect(probe).toMatchObject({
+            ok: false,
+            error: { code: 'limiter', limiterCode: 'MAX_WAIT_EXCEEDED', cause: { code: 'timeout' }, attempts: 1 },
+        });
+        expect(waiting).toMatchObject({
+            ok: false,
+            error: { code: 'limiter', limiterCode: 'MAX_WAIT_EXCEEDED', retryable: false, attempts: 0 },
+        });
     });
 
     it('give back the token booking of a 429, so its retry fits the same tpm', async () => {

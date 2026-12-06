@@ -12,7 +12,7 @@ import {
     type PushOptions,
 } from 'smart-limit';
 import { guard } from '../core/answer.js';
-import type { GenaiError, GenaiLimiterOptions, Result } from '../types.js';
+import type { GenaiError, GenaiErrorCode, GenaiLimiterOptions, Result } from '../types.js';
 
 // -------------------------------------------------------------------
 // --- 1. Types
@@ -52,6 +52,12 @@ export type RunQueue<TJob extends QueueJob, TOut> = {
 /** Minimum HTTP status code indicating server error. */
 const MIN_SERVER_ERROR_STATUS = 500;
 
+/** Retryable error codes signaling outage: lock queue behind single probe. */
+const GLOBAL_ERROR_CODES: ReadonlySet<GenaiErrorCode> = new Set(['rate_limited', 'network', 'timeout']);
+
+/** Limiter codes of halted queue: lock or wait past `maxWaitMs`, or stop. */
+const HALT_CODES: ReadonlySet<string> = new Set(['MAX_WAIT_EXCEEDED', 'STOPPED']);
+
 // -------------------------------------------------------------------
 // --- 3. Exported Functions
 // -------------------------------------------------------------------
@@ -78,15 +84,20 @@ export function createRunQueue<TJob extends QueueJob, TOut>(
 // --- 4. Private Functions
 // -------------------------------------------------------------------
 
-/** Maps GenaiError to smart-limit JobErrorType for retry and backoff routing. */
+/**
+ * **Maps GenaiError to smart-limit JobErrorType**: outages lock queue, request errors retry alone.
+ *
+ * - `backoff_global` (single probe, no `maxRetries` used, bounded by `maxWaitMs`): retryable 429, 5xx, network,
+ *   attempt timeout
+ * - `retry_backoff`: other retryable errors (408, 409, 425, `MALFORMED_FUNCTION_CALL`)
+ * - `fatal`: not retryable
+ */
 function jobErrorType(error: GenaiError): JobErrorType {
     if (!error.retryable) {
         return 'fatal';
     }
     const isServerError = error.code === 'http' && (error.status ?? 0) >= MIN_SERVER_ERROR_STATUS;
-    return error.code === 'rate_limited' || error.code === 'network' || isServerError
-        ? 'backoff_global'
-        : 'retry_backoff';
+    return GLOBAL_ERROR_CODES.has(error.code) || isServerError ? 'backoff_global' : 'retry_backoff';
 }
 
 /** Executes single attempt within limiter queue context. */
@@ -120,20 +131,34 @@ async function attempt<TJob extends QueueJob, TOut>(
     return { ok: false, error: jobError };
 }
 
-/** Translates smart-limit job outcome into `Result`. */
+/**
+ * **Translates smart-limit job outcome into `Result`**.
+ *
+ * - `MAX_WAIT_EXCEEDED` / `STOPPED`: `limiter` error (`retryable: false`) for every call, probe included; own last
+ *   provider error as `cause` and in message
+ * - `RETRIES_EXHAUSTED` / `FATAL`: unwrapped last provider error
+ */
 function toResult<TOut>(outcome: JobOutcome<TOut>, job: QueueJob): Result<TOut, GenaiError> {
     if (outcome.ok) {
         return { ok: true, data: outcome.data };
     }
-    if (outcome.error.code === 'ABORTED') {
+    const { error } = outcome;
+    if (error.code === 'ABORTED') {
         return { ok: false, error: { code: 'aborted', message: 'Aborted', retryable: false } };
     }
-    const error = fromLimiterError(outcome.error);
-    const isRelease = error.limiterCode === 'MAX_WAIT_EXCEEDED' || error.limiterCode === 'STOPPED';
-    return { ok: false, error: error.code === 'limiter' && isRelease ? (job.lastError ?? error) : error };
+    return { ok: false, error: HALT_CODES.has(error.code) ? haltError(error, job.lastError) : fromLimiterError(error) };
 }
 
-/** Converts LimiterError into GenaiError. */
+/** Creates `limiter` error of halted queue; keeps last provider error of call readable. */
+function haltError(error: LimiterError, last: GenaiError | undefined): GenaiError {
+    const halt: GenaiError = { code: 'limiter', message: error.message, retryable: false, limiterCode: error.code };
+    if (last === undefined) {
+        return halt;
+    }
+    return { ...halt, message: `${error.message} Last error (${last.code}): ${last.message}`, cause: last };
+}
+
+/** Converts LimiterError into GenaiError: wrapped provider error, else `timeout` or `limiter` error. */
 function fromLimiterError(error: LimiterError): GenaiError {
     const cause = error.cause as { cause?: unknown } | undefined;
     const last = cause?.cause as GenaiError | undefined;
